@@ -43,7 +43,13 @@ url-shortener/
 | `Dockerfile.inefficient` | Naive single-stage build (SDK image, root user, poor layer caching) |
 | `Dockerfile` | Optimized multi-stage build (ASP.NET runtime image, non-root user, cached restore) |
 | `compose.yaml` | Starts the API and PostgreSQL 17 |
-| `.github/workflows/docker-publish.yml` | Builds the optimized image and pushes it to `ghcr.io` |
+| `.github/workflows/docker-publish.yml` | CI/CD: Trivy scan of the backend, builds and pushes the image to `ghcr.io`, Trivy container scan, SBOM (CycloneDX) and signed SBOM attestation |
+
+Verify the SBOM attestation of the published image (GitHub CLI):
+
+```bash
+gh attestation verify oci://ghcr.io/basthalb/url-shortener:latest --owner BastHalb --predicate-type https://cyclonedx.org/bom
+```
 
 ```bash
 cp .env.example .env              # optional, change the DB password

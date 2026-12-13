@@ -1,6 +1,14 @@
-# Baut das Docker-Image (optimiertes Dockerfile) und veröffentlicht es in der
-# GitHub Container Registry (ghcr.io/<owner>/<repo>).
-name: Docker Image bauen & veröffentlichen
+# CI/CD-Pipeline für den url-shortener
+#
+#   Job 1  backend-scan        Trivy scannt den Quellcode: NuGet-Abhängigkeiten,
+#                              Secrets und Fehlkonfigurationen (z. B. Dockerfiles)
+#   Job 2  build-and-publish   Image bauen + nach ghcr.io pushen, Trivy scannt das
+#                              Container-Image, erzeugt daraus eine SBOM und die SBOM
+#                              wird als signierte Attestation an das Image gehängt
+#
+# Ergebnisse: Zusammenfassung auf der Run-Seite, Reports + SBOM als Artefakte,
+# Attestation unter https://github.com/<owner>/<repo>/attestations
+name: CI/CD - Scan, Build, SBOM & Attestation
 
 on:
   push:
@@ -8,22 +16,75 @@ on:
     tags: ["v*"] # z. B. git tag v1.0.0 && git push --tags
   workflow_dispatch: # manuell über den "Run workflow"-Button starten
 
-# Der automatisch vorhandene GITHUB_TOKEN braucht Schreibrechte für Packages
 permissions:
   contents: read
-  packages: write
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }} # metadata-action schreibt das automatisch klein
 
 jobs:
-  build-and-push:
+  # ---------------------------------------------------------------------------
+  backend-scan:
+    name: Trivy Backend-Scan
     runs-on: ubuntu-latest
 
     steps:
       - name: Code auschecken
         uses: actions/checkout@v7
+
+      # Trivy liest .NET-Abhängigkeiten aus packages.lock.json (nicht aus der .csproj).
+      # Die Lock-Datei wird deshalb hier im CI erzeugt.
+      - name: .NET SDK einrichten
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: NuGet-Lock-Datei erzeugen
+        run: dotnet restore UrlShortener.csproj --use-lock-file
+
+      - name: Trivy - Dateisystem-Scan (Abhängigkeiten, Secrets, Konfiguration)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          format: table
+          output: trivy-backend.txt
+          exit-code: "0" # nur berichten, Pipeline bricht nicht ab
+
+      - name: Ergebnis in die Run-Zusammenfassung schreiben
+        if: always()
+        run: |
+          echo "## Trivy Backend-Scan" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat trivy-backend.txt >> "$GITHUB_STEP_SUMMARY" || echo "kein Report vorhanden" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report als Artefakt hochladen
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-backend-report
+          path: trivy-backend.txt
+
+  # ---------------------------------------------------------------------------
+  build-and-publish:
+    name: Image bauen, scannen, SBOM & Attestation
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # Image nach ghcr.io pushen
+      id-token: write # Sigstore-Zertifikat für die Signatur der Attestation
+      attestations: write # Attestation bei GitHub speichern
+
+    steps:
+      - name: Code auschecken
+        uses: actions/checkout@v7
+
+      # ghcr.io verlangt Kleinbuchstaben (Repo-Owner ist "BastHalb")
+      - name: Image-Namen in Kleinbuchstaben
+        id: img
+        run: echo "name=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
       - name: Docker Buildx einrichten
         uses: docker/setup-buildx-action@v4
@@ -39,13 +100,14 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ steps.img.outputs.name }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha
             type=semver,pattern={{version}}
 
       - name: Image bauen und pushen
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -53,6 +115,58 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Layer-Cache zwischen Pipeline-Läufen (GitHub Actions Cache)
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Gescannt wird genau das gepushte Image (per Digest, nicht per Tag)
+      - name: Trivy - Container-Scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.img.outputs.name }}@${{ steps.build.outputs.digest }}
+          format: table
+          output: trivy-image.txt
+          exit-code: "0" # nur berichten, Pipeline bricht nicht ab
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Trivy - SBOM erzeugen (CycloneDX)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.img.outputs.name }}@${{ steps.build.outputs.digest }}
+          format: cyclonedx
+          output: sbom.cdx.json
+          skip-setup-trivy: true # Trivy ist vom vorigen Schritt schon installiert
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+
+      # Signiert die SBOM, verknüpft sie mit dem Image-Digest und legt die
+      # Attestation zusätzlich neben dem Image in ghcr.io ab
+      - name: SBOM-Attestation erstellen
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.img.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: sbom.cdx.json
+          push-to-registry: true
+
+      - name: Ergebnis in die Run-Zusammenfassung schreiben
+        if: always()
+        run: |
+          echo "## Trivy Container-Scan" >> "$GITHUB_STEP_SUMMARY"
+          echo "Image: \`${{ steps.img.outputs.name }}@${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat trivy-image.txt >> "$GITHUB_STEP_SUMMARY" || echo "kein Report vorhanden" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report und SBOM als Artefakte hochladen
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-image-report-und-sbom
+          path: |
+            trivy-image.txt
+            sbom.cdx.json
