@@ -1,0 +1,18 @@
+# Alles, was nicht ins Build-Context bzw. Image gehört
+**/bin/
+**/obj/
+.git/
+.github/
+.vs/
+.vscode/
+.idea/
+*.user
+
+# Secrets niemals ins Image kopieren
+.env
+
+# Docker-/Doku-Dateien werden für den Build nicht gebraucht
+Dockerfile*
+compose*.yaml
+*.http
+README.md

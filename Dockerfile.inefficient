@@ -1,0 +1,36 @@
+# =============================================================================
+# INEFFIZIENTES Dockerfile – absichtlich schlecht, als Gegenbeispiel.
+# Es funktioniert, aber das Image ist riesig, der Build-Cache bringt fast nichts
+# und der Container läuft als root.
+#
+# Bauen:   docker build -f Dockerfile.inefficient -t url-shortener:inefficient .
+# =============================================================================
+
+# (1) Das komplette SDK-Image (Compiler, NuGet, Build-Tools …) landet im fertigen
+#     Image, obwohl zur Laufzeit nur die ASP.NET-Runtime gebraucht wird.
+#     (Hinweis: "sdk:latest" wäre noch schlechter – mit einem .NET-11-SDK würde der
+#      Build an der global.json scheitern, die nur 10.0.x erlaubt.)
+FROM mcr.microsoft.com/dotnet/sdk:10.0
+
+WORKDIR /app
+
+# (2) Tools "zum Debuggen" – zwei getrennte RUN-Befehle = zwei Layer,
+#     ohne --no-install-recommends und ohne die apt-Listen danach zu löschen.
+#     Ein gecachter "apt-get update"-Layer kann außerdem veraltet sein.
+RUN apt-get update
+RUN apt-get install -y curl git vim
+
+# (3) Alles auf einmal kopieren: Jede kleine Code-Änderung macht den Cache
+#     ab hier ungültig -> "dotnet restore" lädt bei jedem Build alle Pakete neu.
+COPY . .
+
+# (4) Jeder Schritt ein eigener Layer, "build" ist doppelt (publish baut ohnehin
+#     noch einmal) und Quellcode + obj/ + bin/ bleiben zusätzlich im Image.
+RUN dotnet restore
+RUN dotnet build
+RUN dotnet publish -c Release -o out
+
+EXPOSE 8080
+
+# (5) Kein USER-Befehl -> die App läuft als root.
+ENTRYPOINT ["dotnet", "out/UrlShortener.dll"]

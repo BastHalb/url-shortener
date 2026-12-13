@@ -1,0 +1,49 @@
+# Startet die URL-Shortener-API und die Postgres-Datenbank.
+#
+#   docker compose up -d --build
+#   -> API:      http://localhost:8080/api/links
+#   -> Swagger:  http://localhost:8080/swagger
+#
+# Das DB-Passwort kommt aus .env (Vorlage: .env.example), Standard ist "shortener".
+
+name: url-shortener
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: shortener
+      POSTGRES_USER: shortener
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shortener}
+    volumes:
+      # Named Volume -> die Links überleben "docker compose down"
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Die App wartet, bis Postgres wirklich Verbindungen annimmt
+      test: ["CMD-SHELL", "pg_isready -U shortener -d shortener"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    # Kein "ports:" -> die DB ist nur im internen Compose-Netzwerk erreichbar
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile # das optimierte Dockerfile
+    image: url-shortener:latest
+    # Alternativ das Image aus der GitHub-Pipeline verwenden (dann "build:" weglassen):
+    # image: ghcr.io/basthalb/url-shortener:latest
+    restart: unless-stopped
+    environment:
+      # "db" ist der Service-Name oben = Hostname im Compose-Netzwerk
+      ConnectionStrings__Default: "Host=db;Port=5432;Database=shortener;Username=shortener;Password=${POSTGRES_PASSWORD:-shortener}"
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
